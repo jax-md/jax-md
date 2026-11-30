@@ -194,6 +194,7 @@ We provide the following dynamics:
 - [`simulate.nve`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Constant energy simulation; numerically integrates Newton's laws directly.
 - [`simulate.nvt_nose_hoover`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Uses Nose-Hoover chains to simulate a constant temperature system.
 - [`simulate.npt_nose_hoover`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Uses Nose-Hoover chains to simulate a system at constant pressure and temperature.
+- [`simulate.npt_nose_hoover_flex`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Constant pressure and temperature with a box that can change shape: anisotropic, semi-isotropic (membranes) or isotropic coupling.
 - [`simulate.nvt_langevin`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Simulates a system by numerically integrating the Langevin stochastic differential equation.
 - [`simulate.hybrid_swap_mc`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Alternates NVT dynamics with Monte Carlo swapping moves to generate low energy glasses.
 - [`simulate.brownian`](https://jax-md.readthedocs.io/en/main/jax_md.simulate.html) Simulates Brownian motion.
