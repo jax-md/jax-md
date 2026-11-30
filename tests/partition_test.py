@@ -740,6 +740,48 @@ class NeighborListTest(test_util.JAXMDTestCase):
       self.assertFalse(nbrs.did_buffer_overflow)
       self.assertTrue(expected <= found)
 
+  @parameterized.named_parameters(
+    test_util.cases_from_list(
+      {
+        'testcase_name': f'_fractional={fractional}_cell_list={cell_list}',
+        'fractional': fractional,
+        'cell_list': cell_list,
+      }
+      for fractional in [False, True]
+      for cell_list in [False, True]
+    )
+  )
+  def test_neighbor_list_box_none(self, fractional, cell_list):
+    """An explicit `box=None` is the same as leaving the box out."""
+    N = 400
+    box = 12.0
+    R = random.uniform(random.PRNGKey(0), (N, 3))
+    if fractional:
+      displacement, shift = space.periodic_general(box)
+    else:
+      displacement, shift = space.periodic(box)
+      R = R * box
+    neighbor_fn = partition.neighbor_list(
+      displacement,
+      box,
+      2.0,
+      0.5,
+      format=partition.Sparse,
+      fractional_coordinates=fractional,
+      disable_cell_list=not cell_list,
+    )
+    # Move far enough that the update rebuilds the list.
+    R_new = shift(R, 0.4 * random.normal(random.PRNGKey(1), R.shape))
+
+    nbrs = neighbor_fn.allocate(R)
+    nbrs_none = neighbor_fn.allocate(R, box=None)
+    self.assertAllClose(nbrs_none.idx, nbrs.idx)
+    updated = jit(lambda n: n.update(R_new))(nbrs)
+    updated_none = jit(lambda n: n.update(R_new, box=None))(nbrs_none)
+    self.assertFalse(updated_none.did_buffer_overflow)
+    self.assertFalse(np.array_equal(updated_none.idx, nbrs_none.idx))
+    self.assertAllClose(updated_none.idx, updated.idx)
+
 
 if __name__ == '__main__':
   absltest.main()

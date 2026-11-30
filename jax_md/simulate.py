@@ -1201,6 +1201,462 @@ def npt_nose_hoover_invariant(
   return E
 
 
+@dataclasses.dataclass
+class NPTNoseHooverFlexState:
+  """State information for flexible-cell NPT with Nose-Hoover chains.
+
+  Attributes:
+    position: The current position of particles. An ndarray of floats
+      with shape ``[n, spatial_dimension]``.
+    momentum: The momentum of particles. An ndarray of floats
+      with shape ``[n, spatial_dimension]``.
+    force: The current force on the particles. An ndarray of floats with shape
+      ``[n, spatial_dimension]``.
+    mass: The mass of the particles. Can either be a float or an ndarray
+      of floats with shape ``[n]``.
+    box_position: The current box, a ``[spatial_dimension, spatial_dimension]``
+      matrix whose columns are the lattice vectors.
+    box_momentum: The momentum of the box, a symmetric
+      ``[spatial_dimension, spatial_dimension]`` matrix. The box evolves as
+      ``d box / dt = (box_momentum / box_mass) @ box``.
+    box_mass: The mass assigned to the box.
+    dUdeps: The derivative of the potential energy with respect to a symmetric
+      affine strain ``eps`` of the box, applied as ``perturbation = I + eps``.
+      A ``[spatial_dimension, spatial_dimension]`` ndarray. With isotropic
+      coupling only its trace is computed, and it is stored as
+      ``trace / d * I``. Like ``force``, it is carried over from the previous
+      step's energy evaluation.
+    barostat: The variables describing the Nose-Hoover chain coupled to the
+      barostat.
+    thermostat: The variables describing the Nose-Hoover chain coupled to the
+      thermostat.
+  """
+
+  position: Array
+  momentum: Array
+  force: Array
+  mass: Array | float
+
+  box_position: Array
+  box_momentum: Array
+  box_mass: Array
+  dUdeps: Array
+
+  barostat: NoseHooverChain
+  thermostat: NoseHooverChain
+  fix_center_of_mass: bool = dataclasses.static_field(
+    default=False, kw_only=True
+  )
+
+  @property
+  def velocity(self) -> Array:
+    return self.momentum / self.mass
+
+  @property
+  def box(self) -> Array:
+    """Get the current box from a flexible-cell NPT simulation."""
+    return self.box_position
+
+  def set(self, **kwargs) -> 'NPTNoseHooverFlexState':
+    return replace(self, **kwargs)
+
+
+# Matrix products in the flexible-cell integrator apply small corrections, so
+# they must not drop to reduced precision (e.g. TF32 on GPUs).
+_matmul = functools.partial(jnp.matmul, precision=lax.Precision.HIGHEST)
+
+
+def _phi1_minus_eye(A: Array) -> Array:
+  """``phi1(A) - I`` for a small ``A``, where ``phi1(A) = (expm(A) - I) A^-1``.
+
+  Evaluated as the Taylor series ``A / 2! + A^2 / 3! + ...``, which is exact to
+  machine precision for the box velocity times the timestep, as for
+  ``sinhx_x``. The identity is left out so that the small corrections keep their
+  precision.
+  """
+  eye = jnp.eye(A.shape[-1], dtype=A.dtype)
+  out = eye
+  for k in range(8, 1, -1):
+    out = eye + _matmul(A, out) / (k + 1)
+  return _matmul(A, out) / 2
+
+
+def _upper_triangular(box: Array) -> Tuple[Array, Array]:
+  """A rotation ``Q`` and the upper triangular box ``Q.T @ box``."""
+  Q, R = jnp.linalg.qr(box)
+  sign = jnp.sign(jnp.diag(R))
+  return Q * sign, R * sign[:, None]
+
+
+def _kinetic_tensor(momentum: Array, mass: Array | float) -> Array:
+  """``sum_i p_i p_i^T / m_i``, twice the kinetic energy tensor."""
+  return util.high_precision_sum(
+    momentum[:, :, None] * (momentum / mass)[:, None, :], axis=0
+  )
+
+
+def npt_nose_hoover_flex(
+  energy_fn: Callable[..., Array],
+  shift_fn: ShiftFn,
+  dt: float | Array,
+  pressure: float | Array,
+  kT: ArrayLike,
+  barostat_kwargs: Dict[str, Any] | None = None,
+  thermostat_kwargs: Dict[str, Any] | None = None,
+  fix_center_of_mass: bool = False,
+  coupling: str = 'anisotropic',
+) -> Simulator[NPTNoseHooverFlexState]:
+  """Simulation in the NPT ensemble with a box that can change shape.
+
+  Like ``npt_nose_hoover``, but the box can change shape as well as volume. We
+  use the flexible-cell equations of motion of Martyna, Tobias and Klein
+  [#mtk94]_, integrated as in Tuckerman et al. [#tuckerman]_ and Yu et al.
+  [#yu2010]_, with a Nose-Hoover chain on the particles and one on the box,
+  as in ``npt_nose_hoover``. The implementation is adapted, with changes, from
+  the flexible-cell integrator of Bichelmaier et al. [#bichelmaier2024]_ and
+  was developed for the SO3LR Tauri force fields [#kabylda2026]_.
+  The box evolves as ``d box / dt = V_g @ box`` with a symmetric box velocity
+  ``V_g``, so the box has no rotational degrees of freedom. With anisotropic
+  coupling the system is rotated rigidly after each step to keep the box upper
+  triangular, as neighbor lists require: the box should start upper
+  triangular, ``energy_fn`` must be invariant under rotations, and real
+  coordinates are in a frame that rotates slightly from step to step.
+  ``coupling`` sets which deformations are allowed:
+
+  - ``'anisotropic'``: every symmetric deformation, so the pressure tensor is
+    driven to ``pressure`` times the identity (no shear stress). Meant for
+    solids: a liquid has no shear stiffness, so its box can drift into
+    strongly tilted shapes.
+  - ``'semi-isotropic'``: x and y scale together and z on its own, as for
+    membranes normal to z. Three dimensions only.
+  - ``'isotropic'``: uniform scaling, as in ``npt_nose_hoover``.
+
+  Args:
+    energy_fn: A function that produces an energy from a set of particle
+      positions specified as an ndarray of shape ``[n, spatial_dimension]``. It
+      must accept ``box`` and ``perturbation`` keyword arguments, where
+      ``perturbation`` is a ``[spatial_dimension, spatial_dimension]`` matrix
+      that deforms the displacements, as for energy functions built on
+      ``space.periodic_general``.
+    shift_fn: A function from ``space.periodic_general``, with fractional
+      coordinates (the default) or with wrapped real coordinates. Unwrapped
+      real coordinates are not supported.
+    dt: Floating point number specifying the timescale (step size) of the
+      simulation.
+    pressure: Floating point number specifying the target (hydrostatic)
+      pressure. To update the pressure dynamically during a simulation one
+      should pass ``pressure`` as a keyword argument to the step function.
+    kT: Floating point number specifying the temperature in units of Boltzmann
+      constant. To update the temperature dynamically during a simulation one
+      should pass ``kT`` as a keyword argument to the step function.
+    barostat_kwargs: A dictionary of keyword arguments passed to the barostat
+      NHC. Any parameters not set are drawn from a relatively robust default
+      set.
+    thermostat_kwargs: A dictionary of keyword arguments passed to the
+      thermostat NHC. Any parameters not set are drawn from a relatively robust
+      default set.
+    fix_center_of_mass: Remove COM momentum without recentering positions, as
+      in ``npt_nose_hoover``.
+    coupling: One of ``'anisotropic'``, ``'semi-isotropic'`` or ``'isotropic'``.
+
+  Returns:
+    See above.
+
+  .. rubric:: References
+  .. [#mtk94] Martyna, Glenn J., Douglas J. Tobias, and Michael L. Klein.
+    "Constant pressure molecular dynamics algorithms."
+    The Journal of Chemical Physics 101, no. 5 (1994): 4177-4189.
+  .. [#yu2010] Yu, Tang-Qing, Jerry Alejandre, Ricardo Lopez-Rendon,
+    Glenn J. Martyna, and Mark E. Tuckerman.
+    "Measure-preserving integrators for molecular dynamics in the
+    isothermal-isobaric ensemble derived from the Liouville operator."
+    Chemical Physics 370, no. 1-3 (2010): 294-305.
+  .. [#bichelmaier2024] Bichelmaier, Sebastian, Jesus Carrete, and
+    Georg K. H. Madsen.
+    "Neural network enabled molecular dynamics study of HfO2 phase
+    transitions."
+    Physical Review B 110, no. 17 (2024): 174105.
+  .. [#kabylda2026] Kabylda, Adil, Florian N. Brunig, Miguel Gallegos,
+    J. Thorben Frank, Evgeny Moerman, Oliver T. Unke, Stefan Chmiela,
+    Klaus-Robert Muller, and Alexandre Tkatchenko.
+    "SO3LR Tauri: Generally Applicable Force Fields for Reactive
+    (Bio)Molecular Simulations Covering the Periodic Table."
+    arXiv preprint arXiv:2611.06237 (2026).
+  """
+  if coupling not in ('anisotropic', 'semi-isotropic', 'isotropic'):
+    raise ValueError(
+      "coupling must be 'anisotropic', 'semi-isotropic' or 'isotropic', "
+      f'got {coupling!r}.'
+    )
+
+  dt_2 = dt / 2
+
+  barostat_kwargs = default_nhc_kwargs(1000 * dt, barostat_kwargs)
+  barostat = nose_hoover_chain(dt, **barostat_kwargs)
+
+  thermostat_kwargs = default_nhc_kwargs(100 * dt, thermostat_kwargs)
+  thermostat = nose_hoover_chain(dt, **thermostat_kwargs)
+
+  def box_mass(N: int, kT: ArrayLike, tau: float | Array, dtype: Any) -> Array:
+    return jnp.array((N + 1) * kT * tau**2, dtype)
+
+  def project(G: Array) -> Array:
+    """Projects a matrix onto the box deformations that ``coupling`` allows."""
+    dim = G.shape[0]
+    if coupling == 'isotropic':
+      return jnp.trace(G) / dim * jnp.eye(dim, dtype=G.dtype)
+    if coupling == 'semi-isotropic':
+      xy = (G[0, 0] + G[1, 1]) / 2
+      return jnp.diag(jnp.stack([xy, xy, G[2, 2]]))
+    return (G + G.T) / 2
+
+  def force_stress_fn(
+    position: Array, box: Array, **kwargs
+  ) -> Tuple[Array, Array]:
+    eye = jnp.eye(position.shape[1], dtype=position.dtype)
+    # Isotropic coupling uses the scalar strain of `npt_nose_hoover`, which
+    # every energy function supports; only the trace of dU/deps is then known.
+    isotropic = coupling == 'isotropic'
+    eps = jnp.zeros((), position.dtype) if isotropic else jnp.zeros_like(eye)
+
+    def U(position: Array, eps: Array) -> Array:
+      strain = 1 + eps if isotropic else eye + eps
+      return energy_fn(position, box=box, perturbation=strain, **kwargs)
+
+    dUdR, dUdeps = grad(U, argnums=(0, 1))(position, eps)
+    if isotropic:
+      return -dUdR, dUdeps / position.shape[1] * eye
+    return -dUdR, (dUdeps + dUdeps.T) / 2
+
+  def box_force(
+    box: Array,
+    dUdeps: Array,
+    momentum: Array,
+    mass: Array | float,
+    dof: int,
+    pressure: float | Array,
+    kT: ArrayLike,
+  ) -> Array:
+    dim = box.shape[0]
+    eye = jnp.eye(dim, dtype=box.dtype)
+    volume = quantity.volume(dim, box)
+    kinetic = _kinetic_tensor(momentum, mass)
+    G = kinetic - dUdeps + (jnp.trace(kinetic) / dof - pressure * volume) * eye
+    if fix_center_of_mass:
+      # Integrating out the COM contributes an extra V to the NPT density.
+      G = G + kT * eye
+    return project(G)
+
+  def exp_iL1(
+    R: Array, velocity: Array, box: Array, V_b: Array, **kwargs
+  ) -> Tuple[Array, Array, Array | None]:
+    # Exact for a fixed box velocity: in physical units the box goes to
+    # expm(A) @ box and r to expm(A) r + dt phi1(A) v with A = V_b dt. Given
+    # both boxes, shift_fn maps positions affinely from the old box to the
+    # new one, so it gets the remaining displacement pulled back by expm(-A),
+    # dt phi1(-A) v.
+    A = V_b * dt
+    new_box = box + _matmul(A + _matmul(A, _phi1_minus_eye(A)), box)
+    rotation = None
+    if coupling == 'anisotropic':
+      # Shear tilts the box away from the upper triangular form that neighbor
+      # lists need. Rotate the system rigidly back: the new box is
+      # rotation.T @ new_box, which also rotates real positions via shift_fn.
+      rotation, new_box = _upper_triangular(new_box)
+    dR = dt * (velocity + _matmul(velocity, _phi1_minus_eye(-A)))
+    R = shift_fn(R, dR, box=box, new_box=new_box, **kwargs)
+    return R, new_box, rotation
+
+  def exp_iL2(P: Array, F: Array, V_b: Array, dof: int) -> Array:
+    # Exact for a fixed box velocity and force: P -> expm(-A) P +
+    # dt_2 phi1(-A) F with A = (V_b + tr(V_b) / dof) dt_2, using
+    # expm(-A) - I = -A phi1(-A).
+    eye = jnp.eye(V_b.shape[0], dtype=V_b.dtype)
+    A = (V_b + jnp.trace(V_b) / dof * eye) * dt_2
+    dP = dt_2 * F - _matmul(P, A)
+    return P + dP + _matmul(dP, _phi1_minus_eye(-A))
+
+  def init_fn(
+    key: Array,
+    R: Array,
+    box: Box,
+    mass: Array | float = f32(1.0),
+    momenta: Array | None = None,
+    **kwargs,
+  ) -> NPTNoseHooverFlexState:
+    N, dim = R.shape
+    if coupling == 'semi-isotropic' and dim != 3:
+      raise ValueError('Semi-isotropic coupling requires three dimensions.')
+
+    _kT = kT if 'kT' not in kwargs else kwargs['kT']
+
+    box = jnp.asarray(box, dtype=R.dtype)
+    if box.ndim < 2:
+      box = jnp.eye(dim, dtype=R.dtype) * box
+
+    zero = jnp.zeros((), dtype=R.dtype)
+    box_momentum = jnp.zeros((dim, dim), dtype=R.dtype)
+    box_dof = {'isotropic': 1, 'semi-isotropic': 2}.get(
+      coupling, dim * (dim + 1) // 2
+    )
+    dof = quantity.count_dof(R, fix_center_of_mass)
+
+    force, dUdeps = force_stress_fn(R, box, **kwargs)
+    # Momentum and thermostat placeholders; both are overwritten below once
+    # the mass is canonical and the kinetic energy is known.
+    state = NPTNoseHooverFlexState(
+      R,
+      tree_map(jnp.zeros_like, R),
+      force,
+      mass,
+      box,
+      box_momentum,
+      box_mass(N, _kT, barostat_kwargs['tau'], R.dtype),
+      dUdeps,
+      barostat.initialize(box_dof, zero, _kT),
+      thermostat.initialize(dof, zero, _kT),
+      fix_center_of_mass=fix_center_of_mass,
+    )  # pytype: disable=wrong-arg-count
+    state = canonicalize_mass(state)
+    if momenta is None:
+      state = initialize_momenta(state, key, _kT)
+    else:
+      state = canonicalize_momenta(state, momenta)
+    state = constrain_center_of_mass(state)
+    KE = kinetic_energy(state)
+    return state.set(thermostat=thermostat.initialize(dof, KE, _kT))
+
+  def update_box_mass(
+    state: NPTNoseHooverFlexState, kT: ArrayLike
+  ) -> NPTNoseHooverFlexState:
+    N = state.position.shape[0]
+    return state.set(
+      box_mass=box_mass(N, kT, state.barostat.tau, state.position.dtype)
+    )
+
+  def inner_step(
+    state: NPTNoseHooverFlexState, **kwargs
+  ) -> NPTNoseHooverFlexState:
+    _pressure = kwargs.pop('pressure', pressure)
+    _kT = kwargs.get('kT', kT)
+
+    R, P, M, F = state.position, state.momentum, state.mass, state.force
+    box, P_b, M_b = state.box_position, state.box_momentum, state.box_mass
+    dof = quantity.count_dof(R, fix_center_of_mass)
+
+    # The thermostat and barostat only rescale momenta, so the cached `force`
+    # and `dUdeps` still belong to the current positions and box.
+    P_b = P_b + dt_2 * box_force(box, state.dUdeps, P, M, dof, _pressure, _kT)
+    V_b = P_b / M_b
+    P = exp_iL2(P, F, V_b, dof)
+    if fix_center_of_mass:
+      P = project_momentum(P, M)
+
+    R, box, rotation = exp_iL1(R, P / M, box, V_b, **kwargs)
+    if rotation is not None:
+      P = _matmul(P, rotation)
+      P_b = _matmul(rotation.T, _matmul(P_b, rotation))
+      P_b = (P_b + P_b.T) / 2
+      V_b = P_b / M_b
+    F, dUdeps = force_stress_fn(R, box, **kwargs)
+
+    P = exp_iL2(P, F, V_b, dof)
+    if fix_center_of_mass:
+      P = project_momentum(P, M)
+    P_b = P_b + dt_2 * box_force(box, dUdeps, P, M, dof, _pressure, _kT)
+
+    return state.set(
+      position=R,
+      momentum=P,
+      force=F,
+      box_position=box,
+      box_momentum=P_b,
+      dUdeps=dUdeps,
+    )
+
+  def apply_fn(
+    state: NPTNoseHooverFlexState, **kwargs
+  ) -> NPTNoseHooverFlexState:
+    S = state
+    _kT = kT if 'kT' not in kwargs else kwargs['kT']
+
+    bc = barostat.update_mass(S.barostat, _kT)
+    tc = thermostat.update_mass(S.thermostat, _kT)
+    S = update_box_mass(S, _kT)
+
+    P_b, bc = barostat.half_step(S.box_momentum, bc, _kT)
+    P, tc = thermostat.half_step(S.momentum, tc, _kT)
+
+    S = S.set(momentum=P, box_momentum=P_b)
+    S = inner_step(S, **kwargs)
+
+    KE = quantity.kinetic_energy(momentum=S.momentum, mass=S.mass)
+    tc = tc.set(kinetic_energy=KE)
+
+    KE_box = quantity.kinetic_energy(momentum=S.box_momentum, mass=S.box_mass)
+    bc = bc.set(kinetic_energy=KE_box)
+
+    P, tc = thermostat.half_step(S.momentum, tc, _kT)
+    P_b, bc = barostat.half_step(S.box_momentum, bc, _kT)
+
+    return S.set(thermostat=tc, barostat=bc, momentum=P, box_momentum=P_b)
+
+  return init_fn, apply_fn
+
+
+def npt_nose_hoover_flex_invariant(
+  energy_fn: Callable[..., Array],
+  state: NPTNoseHooverFlexState,
+  pressure: float | Array,
+  kT: ArrayLike,
+  **kwargs,
+) -> Array:
+  """The conserved quantity of ``npt_nose_hoover_flex``.
+
+  This function is normally used for debugging the NPT simulation.
+
+  Args:
+    energy_fn: The energy function of the system.
+    state: The current state of the system.
+    pressure: The current goal pressure of the system.
+    kT: The current goal temperature of the system.
+
+  Returns:
+    The Hamiltonian of the extended NPT dynamics.
+  """
+  volume = quantity.volume(state.box.shape[0], state.box)
+  PE = energy_fn(state.position, box=state.box, **kwargs)
+  E = PE + kinetic_energy(state)
+
+  for c in (state.thermostat, state.barostat):
+    E += (
+      c.momentum[0] ** 2 / (2 * c.mass[0])
+      + c.degrees_of_freedom * kT * c.position[0]
+    )
+    for r, p, m in zip(c.position[1:], c.momentum[1:], c.mass[1:]):
+      E += p**2 / (2 * m) + kT * r
+
+  E += pressure * volume
+  E += quantity.kinetic_energy(momentum=state.box_momentum, mass=state.box_mass)
+  if state.fix_center_of_mass:
+    E -= kT * jnp.log(volume)
+
+  return E
+
+
+def pressure_tensor_flex(state: NPTNoseHooverFlexState) -> Array:
+  """The instantaneous pressure tensor of a flexible-cell NPT state.
+
+  Computed from the momenta and the cached strain derivative, without another
+  energy evaluation, as ``(sum_i p_i p_i^T / m_i - dUdeps) / volume``. With
+  isotropic coupling only the trace of ``dUdeps`` is computed, so the potential
+  part is isotropic.
+  """
+  kinetic = _kinetic_tensor(state.momentum, state.mass)
+  volume = quantity.volume(state.box.shape[0], state.box)
+  return (kinetic - state.dUdeps) / volume
+
+
 """Stochastic Simulations
 
 JAX MD includes integrators for stochastic simulations of Langevin dynamics and

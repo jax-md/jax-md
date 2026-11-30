@@ -57,6 +57,7 @@ Deterministic Simulation Environments
 .. autofunction:: nve
 .. autofunction:: nvt_nose_hoover
 .. autofunction:: npt_nose_hoover
+.. autofunction:: npt_nose_hoover_flex
 .. autofunction:: temp_rescale
 .. autofunction:: temp_berendsen
 .. autofunction:: nvk
@@ -75,6 +76,7 @@ Helper Functions
 .. autofunction:: velocity_verlet
 .. autofunction:: nose_hoover_chain
 .. autofunction:: npt_box
+.. autofunction:: pressure_tensor_flex
 .. autofunction:: sinhx_x
 
 Overloadable Functions
@@ -91,6 +93,7 @@ Testing Functions
 ------------------
 .. autofunction:: nvt_nose_hoover_invariant
 .. autofunction:: npt_nose_hoover_invariant
+.. autofunction:: npt_nose_hoover_flex_invariant
 
 Data Types
 -----------
@@ -98,6 +101,7 @@ Data Types
 .. autoclass:: NVEState
 .. autoclass:: NVTNoseHooverState
 .. autoclass:: NPTNoseHooverState
+.. autoclass:: NPTNoseHooverFlexState
 .. autoclass:: NVTLangevinState
 .. autoclass:: BrownianState
 .. autoclass:: NPTCSVRState
