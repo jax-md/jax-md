@@ -521,6 +521,14 @@ class EnergyTest(test_util.JAXMDTestCase):
       E(dr, f64(sigma), f64(epsilon)), E_f64(dr, f64(sigma), f64(epsilon))
     )
 
+  def test_isotropic_cutoff_integer_radii(self):
+    dr = jnp.array([5.0, 15.0, 20.0, 35.0, 45.0])
+    fn = lambda dr: jnp.ones_like(dr)
+    expected = energy.multiplicative_isotropic_cutoff(fn, 10.0, 40.0)(dr)
+    for r_onset, r_cutoff in ((10, 40), (jnp.int32(10), jnp.int32(40))):
+      E = energy.multiplicative_isotropic_cutoff(fn, r_onset, r_cutoff)
+      self.assertAllClose(E(dr), expected)
+
   @parameterized.named_parameters(
     test_util.cases_from_list(
       {

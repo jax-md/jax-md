@@ -595,8 +595,8 @@ def multiplicative_isotropic_cutoff(
 
   def smooth_fn(dr, r_onset, r_cutoff):
     r = dr ** f32(2)
-    r_c = r_cutoff**2
-    r_o = r_onset**2
+    r_c = r_cutoff**2.0
+    r_o = r_onset**2.0
 
     inner = jnp.where(
       dr < r_onset,
