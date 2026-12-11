@@ -286,7 +286,7 @@ def lennard_jones(
   idr12 = idr6 * idr6
   # TODO(schsam): This seems potentially dangerous. We should do ErrorChecking
   # here.
-  return jnp.where(dr > 0, jnp.nan_to_num(f32(4) * epsilon * (idr12 - idr6)), 0)
+  return jnp.where(dr > 0, jnp.nan_to_num(4 * epsilon * (idr12 - idr6)), 0)
 
 
 def lennard_jones_pair(
@@ -595,8 +595,8 @@ def multiplicative_isotropic_cutoff(
 
   def smooth_fn(dr, r_onset, r_cutoff):
     r = dr ** f32(2)
-    r_c = r_cutoff ** f32(2)
-    r_o = r_onset ** f32(2)
+    r_c = r_cutoff**2.0
+    r_o = r_onset**2.0
 
     inner = jnp.where(
       dr < r_onset,
