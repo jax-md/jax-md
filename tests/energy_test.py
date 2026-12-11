@@ -502,6 +502,25 @@ class EnergyTest(test_util.JAXMDTestCase):
       )
       self.assertAllClose(U, Ucomp)
 
+  def test_python_float_parameters_keep_float64(self):
+    if not util.x64_enabled():
+      self.skipTest('Requires x64.')
+    dr = jnp.array([0.9, 1.3, 1.6], dtype=f64)
+    sigma, epsilon, r_onset, r_cutoff = 1.1, 0.9, 1.1, 1.7
+    self.assertAllClose(
+      energy.lennard_jones(dr, sigma, epsilon),
+      energy.lennard_jones(dr, f64(sigma), f64(epsilon)),
+    )
+    E = energy.multiplicative_isotropic_cutoff(
+      energy.lennard_jones, r_onset, r_cutoff
+    )
+    E_f64 = energy.multiplicative_isotropic_cutoff(
+      energy.lennard_jones, f64(r_onset), f64(r_cutoff)
+    )
+    self.assertAllClose(
+      E(dr, f64(sigma), f64(epsilon)), E_f64(dr, f64(sigma), f64(epsilon))
+    )
+
   @parameterized.named_parameters(
     test_util.cases_from_list(
       {
