@@ -362,6 +362,116 @@ class NeighborListTest(test_util.JAXMDTestCase):
 
       self.assertAllClose(dR_row, dR_exact_row)
 
+  def test_invalid_cell_list_batch_size(self):
+    displacement, _ = space.periodic(8.0)
+    for size in (0, -1, True):
+      with self.assertRaisesRegex(ValueError, 'cell_list_batch_size'):
+        partition.neighbor_list(
+          displacement, 8.0, 1.0, cell_list_batch_size=size
+        )
+
+  def test_numpy_cell_list_batch_size(self):
+    displacement, _ = space.periodic(16.0)
+    R = random.uniform(random.PRNGKey(377), (300, 2)) * 16.0
+
+    def build(size):
+      return partition.neighbor_list(
+        displacement,
+        16.0,
+        1.0,
+        format=partition.Sparse,
+        cell_list_batch_size=size,
+      ).allocate(R)
+
+    expected = build(32)
+    for size in (onp.int8(32), onp.uint64(32)):
+      actual = build(size)
+      self.assertFalse(actual.did_buffer_overflow)
+      self.assertAllClose(actual.idx, expected.idx)
+
+  @parameterized.parameters(*partition.NeighborListFormat)
+  def test_batched_cell_candidates(self, format):
+    box = 8.0
+    displacement, _ = space.periodic(box)
+    # Include a pair across the boundary and a partial final batch.
+    R = jnp.array([[0.1, 0.1], [7.9, 0.1], [2.1, 3.1], [2.4, 3.2], [6.3, 6.3]])
+
+    def make_list(batch_size):
+      fn = partition.neighbor_list(
+        displacement, box, 1.0, format=format, cell_list_batch_size=batch_size
+      )
+      return fn.allocate(R, extra_capacity=1)
+
+    expected = make_list(None)
+    actual = make_list(2)
+    self.assertIsNotNone(actual.cell_list_fn)
+    self.assertAllClose(actual.idx, expected.idx)
+    moved = R.at[-1].set(jnp.array([3.1, 3.2]))
+    updated = jit(lambda r, n: n.update(r))(moved, actual)
+    self.assertFalse(updated.did_buffer_overflow)
+    self.assertAllClose(updated.idx, expected.update(moved).idx)
+
+  @parameterized.parameters((False, False), (True, False), (False, True))
+  def test_batched_sparse_mask_and_padding(self, mask_self, custom):
+    displacement, _ = space.periodic(6.0)
+    R = jnp.array([[0.1, 1.0], [0.5, 1.0], [5.7, 1.0]])
+
+    def build(batch):
+      fn = partition.neighbor_list(
+        displacement,
+        6.0,
+        1.0,
+        format=partition.Sparse,
+        mask_self=mask_self,
+        custom_mask_function=(lambda ids: jnp.where(ids == 1, len(R), ids))
+        if custom
+        else None,
+        cell_list_batch_size=batch,
+      )
+      return fn.allocate(R)
+
+    expected = build(None)
+    for batch in (1, 2, 5):
+      actual = build(batch)
+      self.assertFalse(actual.did_buffer_overflow)
+      self.assertAllClose(actual.idx, expected.idx)
+
+  @parameterized.parameters(partition.Sparse, partition.OrderedSparse)
+  def test_sparse_cell_list_capacity(self, format):
+    displacement, _ = space.periodic(10.0)
+    fn = partition.neighbor_list(
+      displacement,
+      10.0,
+      1.0,
+      capacity_multiplier=1.0,
+      format=format,
+      cell_list_batch_size=3,
+    )
+    # Keep each atom in a separate cell so only the edge buffer can overflow.
+    isolated = jnp.array([[0.8, 0.8], [3.2, 0.8], [0.8, 3.2], [3.2, 3.2]])
+    pair = isolated.at[1, 0].set(1.2)
+    cluster = jnp.array([[0.8, 0.8], [1.2, 0.8], [0.8, 1.2], [1.2, 1.2]])
+    update = jit(fn.update)
+    empty = fn.allocate(isolated)
+    self.assertIsNotNone(empty.cell_list_fn)
+    self.assertEqual(empty.idx.shape, (2, 0))
+    self.assertTrue(update(pair, empty).did_buffer_overflow)
+
+    full = fn.allocate(pair)
+    expected = [[1, 0], [0, 1]] if format is partition.Sparse else [[0], [1]]
+    self.assertAllClose(full.idx, jnp.array(expected, i32))
+    padded = update(isolated, full)
+    self.assertAllClose(padded.idx, jnp.full_like(full.idx, len(pair)))
+    restored = update(pair, padded)
+    self.assertFalse(restored.did_buffer_overflow)
+    self.assertAllClose(restored.idx, full.idx)
+    overflow = update(cluster, full)
+    self.assertTrue(overflow.did_buffer_overflow)
+    self.assertEqual(overflow.idx.shape, full.idx.shape)
+    self.assertAllClose(
+      overflow.idx, fn.allocate(cluster).idx[:, : full.max_occupancy]
+    )
+
   def test_cell_list_overflow(self):
     displacement_fn, shift_fn = space.free()
 
