@@ -807,6 +807,7 @@ def neighbor_list(
   custom_mask_function: MaskFn | None = None,
   fractional_coordinates: bool = False,
   format: NeighborListFormat = NeighborListFormat.Dense,
+  cell_list_batch_size: int | None = None,
   **static_kwargs,
 ) -> NeighborListFns:
   """Returns a function that builds a list neighbors for collections of points.
@@ -882,6 +883,12 @@ def neighbor_list(
       cell size used in the cell list will be set to `cutoff / box_size`.
     format: The format of the neighbor list; see the :meth:`NeighborListFormat` enum
       for details about the different choices for formats. Defaults to `Dense`.
+    cell_list_batch_size: Optional positive number of central particles to
+      process together when filtering cell-list candidates. Smaller batches
+      reduce temporary coordinate storage but may increase runtime. Sparse
+      cell lists without a custom mask also pack edges one batch at a time,
+      with an initial counting pass during allocation. By default all particles
+      are processed together. Ignored for all-pairs searches.
     **static_kwargs: kwargs that get threaded through the calculation of
       example positions.
   Returns:
@@ -889,6 +896,15 @@ def neighbor_list(
     list and a method to update an existing neighbor list.
   """
   is_format_valid(format)
+  if cell_list_batch_size is not None and (
+    isinstance(cell_list_batch_size, bool)
+    or not isinstance(cell_list_batch_size, (int, onp.integer))
+    or cell_list_batch_size < 1
+  ):
+    raise ValueError('cell_list_batch_size must be a positive integer.')
+  if cell_list_batch_size is not None:
+    # NumPy scalars can narrow or change the signedness of loop bounds.
+    cell_list_batch_size = int(cell_list_batch_size)
   _always_rebuild = dr_threshold == 0
   box = lax.stop_gradient(box)
   r_cutoff = lax.stop_gradient(r_cutoff)
@@ -908,16 +924,17 @@ def neighbor_list(
       candidates[None, :], (positionShape[0], positionShape[0])
     )
 
-  @partial(jit, static_argnums=2)
+  @partial(jit, static_argnums=4)
   def cell_list_candidate_fn(
     cl_id_buffer: Array,
     particle_cell_id: Array,
-    positionShape: Tuple[int, ...],
     position: Array,
     position_buffer: Array,
+    capacity: int | None,
+    /,
     **metric_kwargs,
-  ) -> Array:
-    N, dim = positionShape
+  ) -> Tuple[Array, Array | None]:
+    N, dim = position.shape
     cell_capacity = cl_id_buffer.shape[dim]
     buf_shape = cl_id_buffer.shape[:dim]
     widths = [3 if c >= 3 else 1 for c in buf_shape[::-1]]
@@ -936,21 +953,59 @@ def neighbor_list(
     cell_1d = jnp.sum(shifted * hash_mult, axis=2)
 
     flat_cell_list = cl_id_buffer.reshape((-1, cell_capacity))
-    cell_1d_flat = cell_1d.reshape(-1)
-    result = flat_cell_list[cell_1d_flat]
-    result = result.reshape(N, n_shifts * cell_capacity)
-
     flat_pos_buf = position_buffer.reshape((-1, cell_capacity, dim))
-    nbr_pos = flat_pos_buf[cell_1d_flat]
-    nbr_pos = nbr_pos.reshape(N, n_shifts * cell_capacity, dim)
-
     d = space.map_bond(partial(metric_sq, **metric_kwargs))
-    pos_expanded = jnp.broadcast_to(position[:, None, :], nbr_pos.shape)
-    dR = d(pos_expanded.reshape(-1, dim), nbr_pos.reshape(-1, dim)).reshape(
-      N, n_shifts * cell_capacity
+
+    def filter_candidates(inputs):
+      points, cells = inputs
+      shape = (*points.shape[:-1], n_shifts * cell_capacity)
+      ids = flat_cell_list[cells].reshape(shape)
+      neighbors = flat_pos_buf[cells].reshape(*shape, dim)
+      centers = jnp.broadcast_to(points[..., None, :], neighbors.shape)
+      dR = d(centers.reshape(-1, dim), neighbors.reshape(-1, dim))
+      return jnp.where(dR.reshape(shape) < cutoff_sq, ids, N)
+
+    inputs = (position, cell_1d)
+    if cell_list_batch_size is None:
+      return filter_candidates(inputs), None
+    if capacity is None:
+      # Dense lists and custom masks require the full table of candidate IDs.
+      return lax.map(
+        filter_candidates, inputs, batch_size=cell_list_batch_size
+      ), None
+
+    # Pack in row order without a global candidate table. Count all valid
+    # edges even if the output fills up, so the caller can detect overflow.
+    batch = min(cell_list_batch_size, N)
+    dtype = (
+      i32 if N * n_shifts * cell_capacity <= onp.iinfo(onp.int32).max else i64
     )
 
-    return jnp.where(dR < cutoff_sq, result, N)
+    def append_block(i, carry):
+      offset, receivers, senders = carry
+      rows = i * batch + jnp.arange(batch, dtype=i32)
+      # Mask the padded rows of the final partial batch after gathering.
+      safe_rows = jnp.minimum(rows, N - 1)
+      ids = filter_candidates((position[safe_rows], cell_1d[safe_rows]))
+      mask = (rows[:, None] < N) & (ids < N)
+      if format is NeighborListFormat.OrderedSparse:
+        mask &= ids < rows[:, None]
+      elif mask_self:
+        mask &= ids != rows[:, None]
+      if capacity == 0:
+        return offset + jnp.sum(mask, dtype=dtype), receivers, senders
+      counts = jnp.cumsum(mask.reshape(-1), dtype=dtype)
+      slots = jnp.where(mask.reshape(-1), offset + counts - 1, capacity)
+      centers = jnp.broadcast_to(rows[:, None], ids.shape)
+      receivers = receivers.at[slots].set(ids.reshape(-1), mode='drop')
+      senders = senders.at[slots].set(centers.reshape(-1), mode='drop')
+      return offset + counts[-1], receivers, senders
+
+    empty = jnp.full(capacity, N, i32)
+    count, receivers, senders = lax.fori_loop(
+      0, (N + batch - 1) // batch, append_block, (dtype(0), empty, empty)
+    )
+    return jnp.stack((receivers, senders)), count.astype(int)
 
   @jit
   def mask_self_fn(idx: Array) -> Array:
@@ -1071,51 +1126,62 @@ def neighbor_list(
           if cl_fn is not None:
             cl = cl_fn.update(position, neighbors.cell_list_capacity)
 
-      use_cell_list = cl is not None
-      if not use_cell_list:
+      def capacity_for(occupancy, candidate_count):
+        extra = N * extra_capacity if is_sparse(format) else extra_capacity
+        # Allocation is eager. Convert before multiplying so float32 cannot
+        # round an exact edge count down when it exceeds 2**24.
+        capacity = int(int(occupancy) * float(capacity_multiplier) + extra)
+        if not is_sparse(format):
+          limit = N - 1 if mask_self else N
+        elif format is NeighborListFormat.Sparse:
+          limit = N * (N - 1) if mask_self else N**2
+        else:
+          limit = N * (N - 1) // 2
+        return min(capacity, candidate_count, limit)
+
+      occupancy = None
+      if cl is None:
         cl_capacity = None
         idx = candidate_fn(position.shape)
       else:
         err = err.update(PEC.CELL_LIST_OVERFLOW, cl.did_buffer_overflow)
-        idx = cell_list_candidate_fn(
-          cl.id_buffer,
-          cl.particle_cell_id,
-          position.shape,
-          position,
-          cl.position_buffer,
-          **kwargs,
-        )
         cl_capacity = cl.cell_capacity
+        args = (cl.id_buffer, cl.particle_cell_id, position, cl.position_buffer)
+        capacity = None
+        if (
+          cell_list_batch_size is not None
+          and is_sparse(format)
+          and custom_mask_function is None
+        ):
+          # Allocation counts first. Updates already know the buffer size.
+          if max_occupancy is None:
+            _, count = cell_list_candidate_fn(*args, 0, **kwargs)
+            assert count is not None
+            width = math.prod(
+              3 if c >= 3 else 1
+              for c in cl.id_buffer.shape[: position.shape[1]]
+            )
+            max_occupancy = capacity_for(count, N * width * cl_capacity)
+          capacity = max_occupancy
+        idx, occupancy = cell_list_candidate_fn(*args, capacity, **kwargs)
 
-      if mask_self:
-        idx = mask_self_fn(idx)
-      if custom_mask_function is not None:
-        idx = custom_mask_function(idx)
+      if occupancy is None:
+        if mask_self:
+          idx = mask_self_fn(idx)
+        if custom_mask_function is not None:
+          idx = custom_mask_function(idx)
 
-      if is_sparse(format):
-        if use_cell_list:
-          idx, occupancy = prune_cell_list_sparse(position, idx, **kwargs)
+        if is_sparse(format):
+          if cl is not None:
+            idx, occupancy = prune_cell_list_sparse(position, idx, **kwargs)
+          else:
+            idx, occupancy = prune_neighbor_list_sparse(position, idx, **kwargs)
         else:
-          idx, occupancy = prune_neighbor_list_sparse(position, idx, **kwargs)
-      else:
-        idx, occupancy = prune_neighbor_list_dense(position, idx, **kwargs)
-
-      if max_occupancy is None:
-        _extra_capacity = (
-          extra_capacity if not is_sparse(format) else N * extra_capacity
-        )
-        max_occupancy = int(occupancy * capacity_multiplier + _extra_capacity)
-        if max_occupancy > idx.shape[-1]:
-          max_occupancy = idx.shape[-1]
-        if not is_sparse(format):
-          capacity_limit = N - 1 if mask_self else N
-        elif format is NeighborListFormat.Sparse:
-          capacity_limit = N * (N - 1) if mask_self else N**2
-        else:
-          capacity_limit = N * (N - 1) // 2
-        if max_occupancy > capacity_limit:
-          max_occupancy = capacity_limit
-      idx = idx[:, :max_occupancy]
+          idx, occupancy = prune_neighbor_list_dense(position, idx, **kwargs)
+        if max_occupancy is None:
+          max_occupancy = capacity_for(occupancy, idx.shape[-1])
+        idx = idx[:, :max_occupancy]
+      assert max_occupancy is not None
       update_fn = neighbor_list_fn if neighbors is None else neighbors.update_fn
       reference_box = None
       if neighbors is None or neighbors.reference_box is not None:
