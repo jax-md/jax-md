@@ -5,6 +5,7 @@ These tests verify the UMA model components and full forward pass work correctly
 
 import os
 from dataclasses import replace
+from unittest import mock
 
 from absl.testing import absltest
 
@@ -16,6 +17,7 @@ import numpy as np
 from jax_md import energy
 from jax_md import space
 from jax_md import test_util
+from jax_md._nn.uma import kernels
 from jax_md._nn.uma.model import UMABackbone, UMAConfig
 from jax_md._nn.uma.model_moe import (
   SO2MConvMoE,
@@ -214,9 +216,9 @@ def manual_mole_linear(layer, x, expert_coefficients, batch_indices, use_bias):
 class SegmentMMTest(test_util.JAXMDTestCase):
   """Tests for segmented MOLE matmul."""
 
-  def skip_without_gpu(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas segment_mm path requires a GPU backend.')
+  def skip_without_triton(self):
+    if not kernels.triton_available():
+      self.skipTest('Pallas segment_mm requires the Triton GPU backend.')
 
   def test_segment_mm_matches_reference(self):
     key = jax.random.PRNGKey(101)
@@ -234,8 +236,19 @@ class SegmentMMTest(test_util.JAXMDTestCase):
       rtol=TEST_TOL,
     )
 
+  def test_segment_mm_falls_back_without_triton(self):
+    x = jnp.arange(10, dtype=jnp.float32).reshape(5, 2)
+    weights = jnp.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=x.dtype)
+    sizes = jnp.array([1, 3], dtype=jnp.int32)
+    with (
+      mock.patch.object(kernels, 'plt', None),
+      mock.patch.object(jax, 'default_backend', return_value='gpu'),
+    ):
+      actual = segment_mm(x, weights, sizes, use_pallas=True, max_size=3)
+    self.assertAllClose(actual, segment_mm_reference(x, weights, sizes))
+
   def test_segment_mm_pallas_matches_reference(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(104)
     x = jax.random.normal(key, (9, 5))
     weights = jax.random.normal(key, (3, 4, 5))
@@ -247,7 +260,7 @@ class SegmentMMTest(test_util.JAXMDTestCase):
     self.assertAllClose(actual, expected, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_segment_mm_pallas_follows_default_matmul_precision(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(105)
     x = jax.random.normal(key, (300, 64), dtype=jnp.float32)
     weights = jax.random.normal(key, (2, 48, 64), dtype=jnp.float32)
@@ -269,7 +282,7 @@ class SegmentMMTest(test_util.JAXMDTestCase):
     self.assertLess(np.abs(np.asarray(out) - exact).max() / scale, 5e-3)
 
   def test_segment_mm_pallas_gradients_match_reference(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(105)
     x = jax.random.normal(key, (9, 4))
     weights = jax.random.normal(key, (3, 5, 4))
@@ -297,7 +310,7 @@ class SegmentMMTest(test_util.JAXMDTestCase):
     self.assertAllClose(dw, dw_ref, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_segment_mm_pallas_hessian_matches_reference(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(107)
     kx, kw, ktx, ktw = jax.random.split(key, 4)
     x = jax.random.normal(kx, (5, 3))
@@ -348,7 +361,7 @@ class SegmentMMTest(test_util.JAXMDTestCase):
     )
 
   def test_segment_mm_pallas_ignores_padded_rows(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(108)
     kx, kw = jax.random.split(key)
     x = jax.random.normal(kx, (7, 3))
@@ -395,7 +408,7 @@ class SegmentMMTest(test_util.JAXMDTestCase):
     self.assertAllClose(actual, expected, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_segment_mm_pallas_3d_matches_flat_reference(self):
-    self.skip_without_gpu()
+    self.skip_without_triton()
     key = jax.random.PRNGKey(106)
     x = jax.random.normal(key, (5, 2, 4))
     weights = jax.random.normal(key, (2, 3, 4))
@@ -467,8 +480,8 @@ class MOLEInferencePathTest(test_util.JAXMDTestCase):
     self.assertAllClose(actual, expected, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_mole_linear_segment_mm_contiguous_opt_in_matches_reference(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas segment_mm path requires a GPU backend.')
+    if not kernels.triton_available():
+      self.skipTest('Pallas segment_mm requires the Triton GPU backend.')
 
     key = jax.random.PRNGKey(19)
     keys = jax.random.split(key, 4)
@@ -1718,9 +1731,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
   """GPU-only UMA kernel backend parity checks."""
 
   def test_pallas_wigner_kernels_match_jax(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
-    from jax_md._nn.uma import kernels
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
 
     key = jax.random.PRNGKey(0)
     kx, kw, km = jax.random.split(key, 3)
@@ -1759,9 +1771,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     self.assertAllClose(actual_e2n, expected_e2n, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_pallas_wigner_kernel_transform_orders_match_jax(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
-    from jax_md._nn.uma import kernels
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
 
     key = jax.random.PRNGKey(23)
     kx, kw, km, ktx, ktw, ktm = jax.random.split(key, 6)
@@ -1873,9 +1884,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
       )
 
   def test_pallas_wigner_hessian_ignores_padded_edges(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
-    from jax_md._nn.uma import kernels
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
 
     key = jax.random.PRNGKey(31)
     kx, kw = jax.random.split(key)
@@ -1908,9 +1918,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     )
 
   def test_pallas_edge_to_node_ignores_padded_edges(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
-    from jax_md._nn.uma import kernels
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
 
     key = jax.random.PRNGKey(37)
     km = jax.random.split(key, 1)[0]
@@ -1945,8 +1954,6 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     )
 
   def test_pallas_wigner_zero_edge_gradients(self):
-    from jax_md._nn.uma import kernels
-
     num_nodes, channels = 3, 2
     x = jnp.ones((num_nodes, 9, channels), dtype=jnp.float32)
     messages = jnp.ones((0, 9, channels), dtype=jnp.float32)
@@ -2080,8 +2087,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     )
 
   def test_pallas_backbone_matches_jax(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
     inputs = (
       jnp.array(
         [[0.0, 0.0, 0.0], [0.7, 0.1, 0.0], [0.1, 0.8, 0.1]],
@@ -2131,8 +2138,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     self.assertAllClose(pallas_out, jax_out, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_pallas_moe_forces_match_jax(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
     cfg = UMAMoEConfig(
       sphere_channels=4,
       lmax=2,
@@ -2180,9 +2187,8 @@ class UMAKernelBackendTest(test_util.JAXMDTestCase):
     self.assertAllClose(pallas_forces, jax_forces, atol=TEST_TOL, rtol=TEST_TOL)
 
   def test_pallas_wigner_vjp_transpose_matches_forward(self):
-    if jax.default_backend() != 'gpu':
-      self.skipTest('Pallas GPU backend is not available.')
-    from jax_md._nn.uma import kernels
+    if not kernels.triton_available():
+      self.skipTest('Pallas Triton GPU backend is not available.')
 
     num_nodes, num_edges, channels = 5, 7, 8
     key = jax.random.PRNGKey(0)
@@ -2214,8 +2220,6 @@ class UMAKernelBatchingTest(test_util.JAXMDTestCase):
   """Traces the batching rules of the UMA Pallas primitives on any backend."""
 
   def test_vmap_of_primitives_and_their_derivatives(self):
-    from jax_md._nn.uma import kernels
-
     weights = jnp.ones((2, 5, 4))
     sizes = jnp.array([3, 3], dtype=jnp.int32)
     starts = jnp.array([0, 3], dtype=jnp.int32)

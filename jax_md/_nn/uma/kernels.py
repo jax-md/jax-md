@@ -1,7 +1,11 @@
 """Pallas implementations for UMA Wigner edge kernels."""
 
+from __future__ import annotations
+
 from functools import partial
-from typing import Sequence
+from importlib import import_module
+from importlib.util import find_spec
+from typing import Any, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -12,12 +16,28 @@ from jax.interpreters import batching
 from jax.interpreters import mlir
 
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import triton as plt
 
 
+def _load_triton() -> Any:
+  # JAX 0.12.2 removed this backend. Let other import errors propagate.
+  name = 'jax.experimental.pallas.triton'
+  if find_spec(name) is None:
+    return None
+  triton = import_module(name)
+  # Older JAX versions (e.g. 0.6.2) expose the module but lack these ops.
+  required = ('CompilerParams', 'load', 'store', 'atomic_add')
+  return triton if all(hasattr(triton, op) for op in required) else None
+
+
+plt = _load_triton()
 COEFFICIENT_DIM = 9
 CHANNEL_BLOCK_SIZE = 128
 MAX_GRID_EDGE_BLOCKS = 65535
+
+
+def triton_available() -> bool:
+  """Whether UMA can dispatch to its Pallas Triton kernels."""
+  return plt is not None and jax.default_backend() == 'gpu'
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -1359,7 +1379,7 @@ def segment_mm(
 ) -> jnp.ndarray:
   """Segmented matmul with support for ``[N, I]`` and ``[N, C, I]`` inputs."""
   sizes = sizes.astype(jnp.int32)
-  use_pallas = use_pallas and jax.default_backend() == 'gpu'
+  use_pallas = use_pallas and triton_available()
   if x.ndim == 2:
     if use_pallas:
       return segment_mm_2d_fwd(x, weights, sizes, max_size)
