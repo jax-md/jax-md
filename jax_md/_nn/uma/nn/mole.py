@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 
 from jax_md import util as jmd_util
-from jax_md._nn.uma.kernels import segment_mm
+from jax_md._nn.uma import kernels
 from jax_md._nn.uma.nn import primitives
 
 Array = jmd_util.Array
@@ -143,10 +143,10 @@ class MOLELinear(eqx.Module):
           self.assume_segment_contiguous_batches
           and self.use_segment_mm_pallas
           and self.max_segment_size is not None
-          and jax.default_backend() == 'gpu'
+          and kernels.triton_available()
         )
         if use_segment_mm:
-          out = segment_mm(
+          out = kernels.segment_mm(
             x,
             mixed_weights,
             jnp.bincount(batch_indices, length=B),

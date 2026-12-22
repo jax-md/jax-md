@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 
 from jax_md import util as jmd_util
+from jax_md._nn.uma import kernels
 from jax_md._nn.uma.common.so3 import create_so3_grid
 from jax_md._nn.uma.nn import primitives
 from jax_md._nn.uma.nn.so2_layers import SO2Convolution
@@ -136,10 +137,8 @@ class Edgewise(eqx.Module):
       and wigner is not None
       and wigner.shape[-2:] == (9, 9)
       and x.shape[-2] == 9
-      and jax.default_backend() == 'gpu'
+      and kernels.triton_available()
     ):
-      from jax_md._nn.uma import kernels
-
       x_message = kernels.node_to_edge_wigner_permute(x, edge_index, wigner)
     else:
       # Get source and target node features
@@ -177,11 +176,9 @@ class Edgewise(eqx.Module):
       and wigner_inv is not None
       and wigner_inv.shape[-2:] == (9, 9)
       and x_message.shape[-2] == 9
-      and jax.default_backend() == 'gpu'
+      and kernels.triton_available()
       and node_offset == 0
     ):
-      from jax_md._nn.uma import kernels
-
       return kernels.edge_to_node_wigner_inverse(
         x_message, edge_index, wigner_inv, x.shape[0]
       )
