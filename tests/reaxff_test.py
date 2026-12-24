@@ -70,6 +70,56 @@ def read_and_process_FF_file(filename, cutoff2=0.001, dtype=jnp.float64):
   return force_field
 
 
+class ReaxFFChargeTest(JAXMDTestCase):
+  @parameterized.parameters(0.0, 1.0)
+  def test_constrained_eem(self, total_charge):
+    # Three interacting atoms and a padding atom, with a non-neutral initial
+    # guess. The last entry of the solution is the Lagrange multiplier.
+    species = jnp.array([0, 1, 0, -1])
+    neighbors = jnp.array([[1, 2], [0, 2], [0, 1], [4, 4]])
+    shielding = jnp.array([1.3, 1.6, 1.4])
+    taper = jnp.array([[0.9, 0.8], [0.9, 0.9], [0.8, 0.9], [0.0, 0.0]])
+
+    def solve(distances, max_iter):
+      # Both directions of an edge have the same shielded distance.
+      d01, d02, d12 = distances
+      pairs = jnp.array([[d01, d02], [d01, d12], [d02, d12], [0.0, 0.0]])
+      return reaxff_energy.calculate_eem_charges(
+        species,
+        species >= 0,
+        neighbors,
+        pairs,
+        taper,
+        jnp.array([9.0, 10.0]),
+        jnp.array([3.7, 8.5]),
+        init_charges=jnp.array([0.1, -0.5, 0.2, 0.0, 0.0]),
+        total_charge=total_charge,
+        backprop_solve=True,
+        tol=1e-12,
+        max_solver_iter=max_iter,
+      )
+
+    def direct(d):
+      return solve(d, -1)
+
+    def iterative(d):
+      return solve(d, 500)
+
+    charges = jax.jit(iterative)(shielding)
+    self.assertAllClose(charges, direct(shielding), atol=1e-10, rtol=1e-10)
+    self.assertAllClose(jnp.sum(charges[:-1]), total_charge, atol=1e-12)
+    self.assertEqual(charges[3], 0.0)
+    self.assertAllClose(
+      jnp.sum(solve(shielding, 1)[:-1]), total_charge, atol=1e-12
+    )
+    self.assertAllClose(
+      jax.jacrev(iterative)(shielding),
+      jax.jacrev(direct)(shielding),
+      atol=1e-10,
+      rtol=1e-10,
+    )
+
+
 class ReaxFFEnergyTest(JAXMDTestCase):
   @classmethod
   def setUpClass(cls):

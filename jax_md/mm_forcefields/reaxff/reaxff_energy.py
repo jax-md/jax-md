@@ -340,6 +340,8 @@ def calculate_eem_charges(
 ) -> Array:
   """EEM charge solver.
 
+  The iterative solver assumes the hardness matrix is positive definite
+  on charge variations that sum to zero.
   If max_solver_iter is set to -1, use direct solve.
 
   Returns:
@@ -352,9 +354,11 @@ def calculate_eem_charges(
     hulp2_mat = jax.lax.stop_gradient(hulp2_mat)
   prev_dtype = tapered_dists.dtype
   N = len(species)
-  # might cause nan issues if 0s not handled well
-  A = safe_mask(
-    hulp2_mat != 0, lambda x: tapered_dists * 14.4 / x, hulp2_mat, 0.0
+  # Avoid division by zero on padded edges, including in the backward pass.
+  valid = (hulp2_mat != 0) & (nbr_inds != N)
+  safe_idx = jnp.where(valid, nbr_inds, 0)
+  A = jnp.where(valid, tapered_dists * 14.4, 0.0) / jnp.where(
+    valid, hulp2_mat, 1.0
   )
   my_idemp = idempotential[species]
   my_elect = electronegativity[species] * atom_mask
@@ -376,28 +380,45 @@ def calculate_eem_charges(
     matrix = matrix.at[N, N].set(0.0)
     return matrix
 
-  mask = nbr_inds != N
-
-  def SPMV_dense(vec):
-    """
-    Matrix-free mat-vec
-    """
-    res = jnp.zeros(shape=(N + 1,), dtype=jnp.float64)
-    s_vec = vec.astype(prev_dtype)[nbr_inds] * mask
-    vals = jax.vmap(jnp.dot)(A, s_vec) + (my_idemp * 2.0) * vec[:N] + vec[N]
-    res = res.at[:N].set(vals * atom_mask)
-    res = res.at[N].set(jnp.sum(vec[:N] * atom_mask))  # sum of charges
-    return res
-
-  b = jnp.zeros(shape=(N + 1,), dtype=jnp.float64)
-  b = b.at[:N].set(-1 * my_elect)
-  b = b.at[N].set(total_charge)
   if max_solver_iter == -1:
+    b = jnp.zeros(shape=(N + 1,), dtype=jnp.float64)
+    b = b.at[:N].set(-1 * my_elect)
+    b = b.at[N].set(total_charge)
     charges = jnp.linalg.solve(to_dense(), b)
   else:
-    charges, conv_info = linalg.cg(
-      SPMV_dense, b, x0=init_charges, tol=tol, maxiter=max_solver_iter
+    # The Lagrange multiplier makes the augmented system indefinite. Solve
+    # for charge changes that sum to zero so CG only sees the curvature of
+    # the energy on the fixed-charge subspace.
+    weights = atom_mask.astype(float)
+    count = jnp.maximum(jnp.sum(weights), 1.0)
+
+    def mean(v):
+      return jnp.sum(weights * v) / count
+
+    def project(v):
+      return weights * (v - mean(v))
+
+    def hardness(v):
+      neighbors = v.astype(prev_dtype)[safe_idx]
+      return jax.vmap(jnp.dot)(A, neighbors) + 2.0 * my_idemp * v
+
+    def matvec(v):
+      # Act as the identity on the orthogonal complement to avoid null modes.
+      p = project(v)
+      return project(hardness(p)) + (v - p)
+
+    uniform = weights * (total_charge / count)
+    initial = None if init_charges is None else project(init_charges[:N])
+    delta, _ = linalg.cg(
+      matvec,
+      -project(my_elect + hardness(uniform)),
+      x0=initial,
+      tol=tol,
+      maxiter=max_solver_iter,
     )
+    q = uniform + project(delta)
+    multiplier = -mean(my_elect + hardness(q))
+    charges = jnp.concatenate([q, multiplier[None]])
   charges = charges.astype(prev_dtype)
   charges = charges.at[:-1].multiply(atom_mask)
   return charges
