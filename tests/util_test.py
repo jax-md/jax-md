@@ -15,6 +15,7 @@
 """Tests for jax_md.util."""
 
 from absl.testing import absltest
+import jax
 import jax.numpy as jnp
 import numpy as onp
 
@@ -41,9 +42,21 @@ class UtilTest(absltest.TestCase):
 
   def test_safe_mask_avoids_invalid_masked_values(self):
     mask = jnp.array([True, False, True])
-    vals = jnp.array([4.0, 0.0, 9.0])
+    # The masked entry is negative, so sqrt is undefined there. Replacing it
+    # before applying fn keeps both the output and the gradient finite.
+    vals = jnp.array([4.0, -1.0, 9.0])
     out = util.safe_mask(mask, lambda x: jnp.sqrt(x), vals, placeholder=-1.0)
     onp.testing.assert_allclose(onp.asarray(out), [2.0, -1.0, 3.0])
+
+    grad = jax.grad(
+        lambda v: jnp.sum(
+            util.safe_mask(mask, lambda x: jnp.sqrt(x), v, placeholder=-1.0)
+        )
+    )(vals)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grad))))
+    onp.testing.assert_allclose(
+        onp.asarray(grad), [0.25, 0.0, 1.0 / 6.0], rtol=1e-6
+    )
 
   def test_high_precision_sum_preserves_dtype(self):
     arr = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
