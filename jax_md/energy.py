@@ -906,12 +906,13 @@ def _sw_angle_interaction(
   Returns:
     Angular interaction energy for one pair of neighbors.
   """
-  a = cutoff / sigma
   dr12 = space.distance(dR12)
   dr13 = space.distance(dR13)
   dr12 = jnp.where(dr12 < cutoff, dr12, 0)
   dr13 = jnp.where(dr13 < cutoff, dr13, 0)
-  term1 = jnp.exp(gamma / (dr12 / sigma - a) + gamma / (dr13 / sigma - a))
+  # Subtract first so distinct distances stay distinct near the cutoff.
+  scale = gamma * sigma
+  term1 = jnp.exp(scale / (dr12 - cutoff) + scale / (dr13 - cutoff))
   cos_angle = quantity.cosine_angle_between_two_vectors(dR12, dR13)
   term2 = (cos_angle + 1.0 / 3) ** 2
   within_cutoff = (
@@ -929,12 +930,12 @@ def _sw_radial_interaction(
   sigma: float, B: float, cutoff: float, r: Array
 ) -> Array:
   """The two body term of the Stillinger-Weber potential."""
-  a = cutoff / sigma
   p = 4
-  term1 = B * (r / sigma) ** (-p) - 1.0
   within_cutoff = (r > 0) & (r < cutoff)
-  r = jnp.where(within_cutoff, r, 0)
-  term2 = jnp.exp(1 / (r / sigma - a))
+  # Avoid singularities at zero and at the cutoff even in masked gradients.
+  r = jnp.where(within_cutoff, r, -sigma)
+  term1 = B * (r / sigma) ** (-p) - 1.0
+  term2 = jnp.exp(sigma / (r - cutoff))
   return jnp.where(within_cutoff, term1 * term2, 0.0)
 
 
