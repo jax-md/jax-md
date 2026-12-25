@@ -411,6 +411,51 @@ class EnergyTest(test_util.JAXMDTestCase):
     N = positions.shape[0]
     self.assertAllClose(energy_fn(positions) / N, -4.336503155764325)
 
+  @parameterized.parameters(False, True)
+  def test_stillinger_weber_parameter_gradients(self, use_neighbors):
+    # One interacting pair at r = 2. The isolated atom also gives a
+    # zero-distance padding entry when gathering its neighbor positions.
+    R = jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [8.0, 0.0, 0.0]])
+    displacement, _ = space.free()
+    if use_neighbors:
+      make, _ = energy.stillinger_weber_neighbor_list(
+        displacement, 20.0, cutoff=3.0, disable_cell_list=True
+      )
+      neighbors = make.allocate(R)
+
+    def potential(params):
+      sigma, B, cutoff = params
+      if use_neighbors:
+        _, fn = energy.stillinger_weber_neighbor_list(
+          displacement,
+          20.0,
+          sigma=sigma,
+          B=B,
+          cutoff=cutoff,
+          A=1.0,
+          epsilon=1.0,
+          disable_cell_list=True,
+        )
+        return fn(R, neighbors)
+      return energy.stillinger_weber(
+        displacement, sigma=sigma, B=B, cutoff=cutoff, A=1.0, epsilon=1.0
+      )(R)
+
+    # The pair energy is (B * (sigma / r)**4 - 1) * exp(sigma / (r - cutoff)).
+    params = jnp.array([2.0, 0.5, 3.0])
+    expected = jnp.array([1.5, 1.0, -1.0]) * jnp.exp(-2.0)
+    self.assertAllClose(jit(grad(potential))(params), expected)
+
+  def test_stillinger_weber_just_inside_cutoff(self):
+    # In float32, r / sigma can round to cutoff / sigma just below cutoff.
+    # Both the pair and angle contributions of this bond should vanish.
+    cutoff = jnp.float32(3.77118)
+    r = jnp.nextafter(cutoff, jnp.float32(0))
+    R = jnp.array([[0, 0, 0], [2.2, 0, 0], [0, 4, 0]], dtype=jnp.float32)
+    displacement, _ = space.free()
+    evaluate = jax.value_and_grad(energy.stillinger_weber(displacement))
+    self.assertAllClose(evaluate(R.at[2, 1].set(r)), evaluate(R))
+
   @parameterized.named_parameters(
     test_util.cases_from_list(
       {
