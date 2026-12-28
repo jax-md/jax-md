@@ -236,9 +236,15 @@ def coulomb_neighbor_list(
   cutoff: float = 9.0,
   fractional_coordinates: bool = False,
 ) -> Tuple[partition.NeighborListFns, Callable[..., Array]]:
-  nbr_box = (
-    jnp.diag(box) if (isinstance(box, jnp.ndarray) and box.ndim == 2) else box
-  )
+  # Fractional cell widths depend on distances between opposite faces.
+  # Dropping a tilt can make cells too narrow and silently miss neighbors.
+  nbr_box = box
+  if (
+    not fractional_coordinates
+    and isinstance(box, jnp.ndarray)
+    and box.ndim == 2
+  ):
+    nbr_box = jnp.diag(box)
   neighbor_fn, direct_fn = coulomb_direct_neighbor_list(
     displacement_fn,
     nbr_box,

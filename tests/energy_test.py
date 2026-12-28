@@ -1487,6 +1487,24 @@ class EnergyTest(test_util.JAXMDTestCase):
       rtol=tol,
     )
 
+  def test_coulomb_neighbor_list_tilted_cell(self):
+    # These points are 5.95 apart but two x cells apart if the tilt is lost.
+    box = jnp.array([[30.03, 6.0, 0.0], [0.0, 30.03, 0.0], [0.0, 0.0, 30.0]])
+    R = jnp.array([[0.199, 0.4, 0.1], [0.401, 0.361, 0.1]])
+    d, _ = space.periodic_general(box)
+    neighbor_fn, _ = energy.coulomb_neighbor_list(
+      d,
+      box,
+      jnp.array([1.0, -1.0]),
+      32,
+      cutoff=6.0,
+      fractional_coordinates=True,
+    )
+    neighbors = neighbor_fn.allocate(R)
+    self.assertFalse(neighbors.did_buffer_overflow)
+    self.assertLess(jnp.linalg.norm(d(R[0], R[1])), 6.0)
+    self.assertAllClose(neighbors.idx, jnp.array([[1], [0]], dtype=jnp.int32))
+
   def test_coulomb_octions(self):
     dat = loadmat('tests/data/pme/octions.mat')
     xyzq = dat['crdq']
